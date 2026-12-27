@@ -9,16 +9,18 @@ import { it, type TestContext } from "node:test";
 import {
 	BACKGROUND_CONTEXT as context,
 	type PiRoamPrincipal,
+	type PluginName,
 	type Reference,
+	type SessionId,
 	type ThingId,
 	type WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
 import { type AttemptId, flowOf } from "@earendil-works/pi-roam/v1/auth";
 import type { ModelId, ProviderId } from "@earendil-works/pi-roam/v1/providers";
-import { makeThing, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
+import { FileVaultKind } from "@earendil-works/pi-roam/v1/secrets";
+import { makeThing, newToken, OneThing, Things } from "@earendil-works/pi-roam/v1/server";
 import { CredentialSignIns } from "@earendil-works/pi-roam/v1/server/auth";
 import { ModelDefinitions } from "@earendil-works/pi-roam/v1/server/providers";
-import { FileVaultKind } from "@earendil-works/pi-roam/v1/secrets";
 import { person, type TestServer, testServer, thingsStore } from "@earendil-works/pi-roam/v1/testing";
 import { LiteLLMProvider } from "../contract.ts";
 
@@ -158,6 +160,8 @@ it("discovers its proxy's models at make and offers them, sorted, with their lim
 	const thing = await makeProxy(server, maker, pi);
 	await holding(server, maker, pi, thing, async (ref) => {
 		const models = await ref.models.watch(context);
+		// A watched member keeps updating only while its watch is started.
+		models.start(async () => {});
 		try {
 			const list = await waitFor(
 				() => models.value,
@@ -186,8 +190,20 @@ it("answers a request's auth from the stored key, and a model's definition from 
 	const pi = await piOf(server);
 	await vaultReady(server);
 	const maker = await person(server, { name: "Ann", in: [pi] }, context);
+	// `authorize` is the agents' Use tick: a session's worker holds it, its agents Viewers here.
+	const session = newToken() as SessionId;
+	await (await thingsStore(server.host, context)).setRole(
+		{
+			workspace: pi,
+			party: { kind: "agent", session },
+			role: "viewer",
+			source: { kind: "manual" },
+			by: { kind: "plugin", plugin: "pi.testing" as PluginName },
+		},
+		context,
+	);
 	const thing = await makeProxy(server, maker, pi);
-	await holding(server, maker, pi, thing, async (ref) => {
+	await holding(server, { kind: "worker", session }, pi, thing, async (ref) => {
 		await waitFor(
 			() => ref.modelsRefreshedAt.value.kind,
 			(kind) => kind === "refreshed",
