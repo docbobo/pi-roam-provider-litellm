@@ -33,6 +33,7 @@ export interface ModelInfoEntry {
 		readonly output_cost_per_token?: unknown;
 		readonly cache_read_input_token_cost?: unknown;
 		readonly input_cost_per_token_cached?: unknown;
+		readonly cache_creation_input_token_cost?: unknown;
 		readonly supports_reasoning?: unknown;
 		readonly supports_vision?: unknown;
 		readonly supports_prompt_caching?: unknown;
@@ -49,11 +50,20 @@ export interface ModelInfoEntry {
 			readonly max_output_tokens?: unknown;
 			readonly input_cost_per_token?: unknown;
 			readonly output_cost_per_token?: unknown;
+			readonly cache_read_input_token_cost?: unknown;
+			readonly input_cost_per_token_cached?: unknown;
+			readonly cache_creation_input_token_cost?: unknown;
 			readonly supports_reasoning?: unknown;
 			readonly supports_vision?: unknown;
 			readonly reasoning_effort_levels?: unknown;
 		};
 	};
+}
+
+/** One deployment's pricing in a routing group's `/model_group/info` row (`costs`: per-token USD). */
+export interface RoutingGroupPricing {
+	readonly provider?: unknown;
+	readonly costs?: Readonly<Record<string, unknown>>;
 }
 
 /** One routing group's row of LiteLLM's `/model_group/info` (a deployment merge the proxy makes itself). */
@@ -64,6 +74,7 @@ export interface ModelGroupInfoEntry {
 	readonly max_output_tokens?: unknown;
 	readonly input_cost_per_token?: unknown;
 	readonly output_cost_per_token?: unknown;
+	readonly deployment_pricing?: readonly RoutingGroupPricing[] | null;
 	readonly supports_reasoning?: unknown;
 	readonly supports_vision?: unknown;
 }
@@ -80,6 +91,7 @@ interface RouteFacts {
 	inputCost?: number;
 	outputCost?: number;
 	cacheReadCost?: number;
+	cacheWriteCost?: number;
 	reasoning: boolean;
 	vision: boolean;
 }
@@ -154,14 +166,28 @@ export function modelsFromDiscovery(
 	}
 	for (const entry of groupEntries) {
 		const route = wireString(entry.model_group);
-		if (route === undefined || route.includes("*") || routes.has(route)) continue;
+		if (route === undefined || route.includes("*")) continue;
 		const mode = wireString(entry.mode);
 		if (mode !== undefined && !CHAT_MODES.has(mode)) continue;
+		const costs = {
+			inputCost: routingGroupCost(entry, "input_cost_per_token", false),
+			outputCost: routingGroupCost(entry, "output_cost_per_token", false),
+			cacheReadCost: routingGroupCost(entry, "cache_read_input_token_cost", true),
+			cacheWriteCost: routingGroupCost(entry, "cache_creation_input_token_cost", true),
+		};
+		const found = routes.get(route);
+		if (found !== undefined) {
+			// A deployment's row wins; the group only fills costs the deployment rows did not state.
+			found.inputCost ??= costs.inputCost;
+			found.outputCost ??= costs.outputCost;
+			found.cacheReadCost ??= costs.cacheReadCost;
+			found.cacheWriteCost ??= costs.cacheWriteCost;
+			continue;
+		}
 		routes.set(route, {
 			contextWindow: wireNumber(entry.max_input_tokens),
 			maxTokens: wireNumber(entry.max_output_tokens),
-			inputCost: wireNumber(entry.input_cost_per_token),
-			outputCost: wireNumber(entry.output_cost_per_token),
+			...costs,
 			reasoning: entry.supports_reasoning === true,
 			vision: entry.supports_vision === true,
 		});
@@ -186,6 +212,7 @@ function merge(routes: Map<string, RouteFacts>, route: string, facts: RouteFacts
 	found.inputCost ??= facts.inputCost;
 	found.outputCost ??= facts.outputCost;
 	found.cacheReadCost ??= facts.cacheReadCost;
+	found.cacheWriteCost ??= facts.cacheWriteCost;
 	found.reasoning ||= facts.reasoning;
 	found.vision ||= facts.vision;
 }
@@ -210,7 +237,13 @@ function factsOf(
 		maxTokens: wireNumber(info.max_output_tokens) ?? wireNumber(fallback.max_output_tokens),
 		inputCost: wireNumber(info.input_cost_per_token) ?? wireNumber(fallback.input_cost_per_token),
 		outputCost: wireNumber(info.output_cost_per_token) ?? wireNumber(fallback.output_cost_per_token),
-		cacheReadCost: wireNumber(info.cache_read_input_token_cost) ?? wireNumber(info.input_cost_per_token_cached),
+		cacheReadCost:
+			wireNumber(info.cache_read_input_token_cost) ??
+			wireNumber(info.input_cost_per_token_cached) ??
+			wireNumber(fallback.cache_read_input_token_cost) ??
+			wireNumber(fallback.input_cost_per_token_cached),
+		cacheWriteCost:
+			wireNumber(info.cache_creation_input_token_cost) ?? wireNumber(fallback.cache_creation_input_token_cost),
 		reasoning:
 			info.supports_reasoning === true ||
 			fallback.supports_reasoning === true ||
@@ -220,6 +253,33 @@ function factsOf(
 			info.supports_high_reasoning_effort === true,
 		vision: info.supports_vision === true || fallback.supports_vision === true,
 	};
+}
+
+/**
+ * `field`'s per-token rate for routing group `entry`; `cache` fields come only from `deployment_pricing` (LiteLLM
+ * reports no top-level cache rate). A member that omits a cache rate is billed at its input rate (never understate),
+ * and the rate is unknown unless every member states it. The top-level input and output rates are the group's widest.
+ */
+function routingGroupCost(entry: ModelGroupInfoEntry, field: string, cache: boolean): number | undefined {
+	if (!cache) {
+		const direct =
+			field === "input_cost_per_token"
+				? wireNumber(entry.input_cost_per_token)
+				: wireNumber(entry.output_cost_per_token);
+		if (direct !== undefined) return direct;
+	}
+	const pricing: readonly RoutingGroupPricing[] = Array.isArray(entry.deployment_pricing)
+		? entry.deployment_pricing
+		: [];
+	if (pricing.length === 0) return undefined;
+	const rates = pricing.map((member) => {
+		const costs = member.costs;
+		if (typeof costs !== "object" || costs === null) return undefined;
+		const rate = wireNumber(costs[field]);
+		if (rate !== undefined) return rate;
+		return cache ? wireNumber(costs.input_cost_per_token) : undefined;
+	});
+	return rates.every((rate): rate is number => rate !== undefined) ? Math.max(...rates) : undefined;
 }
 
 /** Whether the deployment is blocked (or paused: LiteLLM marks a paused one's row blocked to callers). */
@@ -246,7 +306,7 @@ function modelOf(root: string, route: string, facts: RouteFacts): Model<Api> {
 			input: perMillion(facts.inputCost),
 			output: perMillion(facts.outputCost),
 			cacheRead: perMillion(facts.cacheReadCost),
-			cacheWrite: 0,
+			cacheWrite: perMillion(facts.cacheWriteCost),
 		},
 	};
 }

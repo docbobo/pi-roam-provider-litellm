@@ -109,7 +109,14 @@ it("reads LiteLLM's nested model_info copy when the flat row lacks a field", () 
 			{
 				model_name: "routed",
 				model_info: { mode: "chat" },
-				litellm_params: { model_info: { max_input_tokens: 64_000, supports_reasoning: true } },
+				litellm_params: {
+					model_info: {
+						max_input_tokens: 64_000,
+						supports_reasoning: true,
+						cache_read_input_token_cost: 0.000_000_4,
+						cache_creation_input_token_cost: 0.000_000_5,
+					},
+				},
 			},
 		],
 		[],
@@ -117,6 +124,77 @@ it("reads LiteLLM's nested model_info copy when the flat row lacks a field", () 
 	);
 	assert.equal(models[0]!.contextWindow, 64_000);
 	assert.equal(models[0]!.reasoning, true);
+	assert.ok(Math.abs(models[0]!.cost.cacheRead - 0.4) < 1e-9);
+	assert.ok(Math.abs(models[0]!.cost.cacheWrite - 0.5) < 1e-9);
+});
+
+it("prices a routing group from deployment_pricing and fills a deployment route's missing costs", () => {
+	const models = modelsFromDiscovery(
+		"http://proxy:4000",
+		[
+			{
+				model_name: "lite-auto",
+				model_info: { mode: "chat", max_input_tokens: 1_024_000, max_output_tokens: 128_000 },
+			},
+			{
+				model_name: "priced",
+				model_info: {
+					mode: "chat",
+					input_cost_per_token: 0.000_001,
+					output_cost_per_token: 0.000_002,
+					cache_creation_input_token_cost: 0.000_001_5,
+				},
+			},
+		],
+		[
+			{
+				model_group: "lite-auto",
+				mode: "chat",
+				input_cost_per_token: null,
+				output_cost_per_token: null,
+				deployment_pricing: [
+					{
+						provider: "openai",
+						costs: {
+							input_cost_per_token: 0.000_002,
+							output_cost_per_token: 0.000_01,
+							cache_read_input_token_cost: 0.000_000_5,
+						},
+					},
+					{
+						provider: "anthropic",
+						costs: {
+							input_cost_per_token: 0.000_004,
+							output_cost_per_token: 0.000_02,
+							cache_read_input_token_cost: 0.000_001,
+						},
+					},
+				],
+			},
+			{
+				model_group: "priced",
+				mode: "chat",
+				input_cost_per_token: 0.000_009,
+				deployment_pricing: [
+					{
+						provider: "some-provider",
+						costs: { input_cost_per_token: 0.000_009, output_cost_per_token: 0.000_03 },
+					},
+				],
+			},
+		],
+		[],
+	);
+	const byId = new Map(models.map((model) => [model.id, model]));
+	const auto = byId.get("lite-auto")!;
+	// The deployment row's limits win; the group's deployment_pricing supplies the widest rates.
+	assert.equal(auto.contextWindow, 1_024_000);
+	assert.equal(auto.maxTokens, 128_000);
+	assert.deepEqual(auto.cost, { input: 4, output: 20, cacheRead: 1, cacheWrite: 4 });
+
+	const priced = byId.get("priced")!;
+	// A deployment's own rate wins; the group only fills the deployment's missing cache-read rate.
+	assert.deepEqual(priced.cost, { input: 1, output: 2, cacheRead: 9, cacheWrite: 1.5 });
 });
 
 it("adds routing groups /model/info has no deployment for, and ids only /v1/models lists, as fallbacks", () => {
