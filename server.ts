@@ -117,7 +117,6 @@ export default defineFacet((host, self) => {
 		const details = DetailsValue.at(own, id);
 		// A member's `own.get` runs only while the factory declares it: bound here, used in the methods.
 		const secrets = own.get(Secrets, {});
-		const mcpSync = own.get(McpSync, {});
 		const infos = own.derive([stored.value], ([now]) => storedModels(now).map(modelInfo));
 		/** Discovers the proxy's models now; a failure is recorded on the catalog and refused with its words. Either way
 		 * the MCP sync runs after it: its failure is reported, never the refresh's answer. */
@@ -143,7 +142,9 @@ export default defineFacet((host, self) => {
 				failed = cause;
 			}
 			try {
-				await mcpSync.sync({ provider: thing }, ctx);
+				// Resolved at call time, not bound in the factory: McpSync's startup sync reads
+				// ProxyCatalog, so a factory dependency would deadlock both activations.
+				await (await ctx.get(McpSync, {})).sync({ provider: thing }, ctx);
 			} catch (error) {
 				reportError(`litellm.proxy: the MCP sync of ${thing} failed`, error, ctx);
 			}
