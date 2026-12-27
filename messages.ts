@@ -18,6 +18,8 @@ export const messages = proxyPlugin.messages({
 		modelsEmptyLabel: "No models discovered",
 		modelsEmptyText: "The proxy offers no models yet",
 		catalogFailed: "The proxy could not be reached",
+		mcpSource: "The LiteLLM provider's key",
+		mcpSignedOut: "The LiteLLM provider's key is not available.",
 	},
 	de: {
 		kindTitle: "LiteLLM",
@@ -33,5 +35,7 @@ export const messages = proxyPlugin.messages({
 		modelsEmptyLabel: "Keine Modelle entdeckt",
 		modelsEmptyText: "Der Proxy bietet noch keine Modelle an",
 		catalogFailed: "Der Proxy war nicht erreichbar",
+		mcpSource: "Der Schlüssel des LiteLLM-Anbieters",
+		mcpSignedOut: "Der Schlüssel des LiteLLM-Anbieters ist nicht verfügbar.",
 	},
 });

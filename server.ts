@@ -16,29 +16,23 @@ import {
 	invalid,
 	type JsonValue,
 	type Model,
-	method,
 	nullable,
 	num,
 	obj,
 	opt,
-	PersonId,
 	type PiRoamPrincipal,
 	PluginError,
-	type Reference,
+	reportError,
 	type Schema,
 	str,
-	ThingId,
 	unknown,
 } from "@earendil-works/pi-roam/v1";
-import { AttemptId, flowOf } from "@earendil-works/pi-roam/v1/auth";
+import { flowOf } from "@earendil-works/pi-roam/v1/auth";
 import {
 	DEFAULT_PROMPT_CACHE,
 	type ModelCatalog,
-	ModelCatalog as ModelCatalogSchema,
-	ModelId,
 	type ModelProviderInfo,
 	type ModelsRefreshedAt,
-	ModelsRefreshedAt as ModelsRefreshedAtSchema,
 	PromptCache,
 } from "@earendil-works/pi-roam/v1/providers";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
@@ -46,27 +40,21 @@ import { type CredentialFlow, CredentialFlows, saveSignInCredential } from "@ear
 import {
 	type ModelDefinitionSource,
 	ModelDefinitions,
-	ModelRows,
 	modelDefinition,
 	modelInfo,
 	modelRows,
 	setPromptCache,
 } from "@earendil-works/pi-roam/v1/server/providers";
-import { Secrets, withSecret } from "@earendil-works/pi-roam/v1/server/secrets";
+import { Secrets } from "@earendil-works/pi-roam/v1/server/secrets";
 import { LITELLM_PROVIDER_NAME, LITELLM_PROVIDER_TYPE, LiteLLMProvider } from "./contract.ts";
 import { discoverModels, normalizeBaseUrl } from "./discover.ts";
+import { McpSync, serveMcpSync } from "./mcp-sync.ts";
 import { messages } from "./messages.ts";
+import { keyOf, ProxyCatalog } from "./own.ts";
 import { proxyPlugin } from "./plugin.ts";
 
 /** A provider kind's thing id, from a local's plain one. */
 type ProviderThing = IdOf<typeof LiteLLMProvider>;
-
-/** A provider's address and its sign-in's Secrets token, per thing (`undefined` token: an open proxy, no key). */
-const DetailsValue = proxyPlugin.thingValue(LiteLLMProvider, "details", {
-	version: 1,
-	schema: obj({ baseUrl: str(), token: opt(str()) }),
-	empty: { baseUrl: "" },
-});
 
 /** A provider's catalog as stored: the models of its last successful discovery (pi-ai definitions, plain JSON:
  * `modelDefinition` makes them so; the schema checks rows only), when it ran, and the last failure's. */
@@ -82,6 +70,13 @@ type StoredCatalog = {
 	problem: string | null;
 	failedAt: number | null;
 };
+
+/** A provider's address and its sign-in's Secrets token, per thing (`undefined` token: an open proxy, no key). */
+const DetailsValue = proxyPlugin.thingValue(LiteLLMProvider, "details", {
+	version: 1,
+	schema: obj({ baseUrl: str(), token: opt(str()) }),
+	empty: { baseUrl: "" },
+});
 
 /** A provider's models (`undefined` values dropped, as pi-ai's definitions carry them), per thing. */
 const CatalogValue = proxyPlugin.thingValue(LiteLLMProvider, "catalog", {
@@ -106,52 +101,6 @@ const PromptCacheValue = proxyPlugin.thingValue(LiteLLMProvider, "prompt-cache",
 /** The kind's credential flow, named as the kind (the sign-in form asks its one prompt: the key). */
 const FLOW = flowOf(LiteLLMProvider);
 
-/**
- * A provider's catalog on the server: its models as the `models` list's rows (`rows`), whether they can be listed
- * (`catalog`: the last refresh's failure), when they were last discovered (`refreshedAt`: `never` until the first
- * discovery), its address and sign-in token for its own object's `authorize` (`details`), a model's definition
- * (`null`: not offered), a discovery now (`refresh`, with the failure's words when it fails), and a new sign-in's
- * adoption (`signIn`). Server code of this plugin only.
- */
-const ProxyCatalog = proxyPlugin.local("proxy-catalog", {
-	version: 1,
-	params: { thing: ThingId },
-	members: {
-		rows: ModelRows,
-		catalog: ModelCatalogSchema,
-		refreshedAt: ModelsRefreshedAtSchema,
-		details: obj({ baseUrl: str(), token: opt(str()) }),
-		definition: method(obj({ model: ModelId }), unknown()),
-		refresh: method(obj({})),
-		signIn: method(obj({ attempt: AttemptId, person: PersonId })),
-	},
-});
-
-/** The key of the sign-in Secrets token `token` holds ("" for an open proxy's `none`). */
-function keyOf(
-	secrets: Reference<typeof Secrets>,
-	thing: ThingId,
-	token: string,
-	ctx: Ctx<PiRoamPrincipal>,
-): Promise<string> {
-	return withSecret(
-		secrets,
-		{ thing, token },
-		(bytes) => {
-			const credential: unknown = JSON.parse(new TextDecoder().decode(bytes));
-			if (typeof credential !== "object" || credential === null || !("type" in credential))
-				throw invalid("args", "litellm.proxy: the stored credential is no JSON object");
-			const { type } = credential as { type: string };
-			if (type === "none") return "";
-			if (type !== "api_key" || !("key" in credential)) throw invalid("args", `litellm.proxy: no key for ${type}`);
-			const { key } = credential as { key: unknown };
-			if (typeof key !== "string") throw invalid("args", "litellm.proxy: the stored key is no string");
-			return key;
-		},
-		ctx,
-	);
-}
-
 /** The refusal of a refresh whose discovery failed, in the providers plugin's words every Refresh models shows. */
 function refreshFailed(cause: unknown): PluginError {
 	const details = cause instanceof Error ? cause.message : String(cause);
@@ -161,18 +110,22 @@ function refreshFailed(cause: unknown): PluginError {
 }
 
 export default defineFacet((host, self) => {
+	serveMcpSync(host);
 	host.serve(ProxyCatalog, ({ thing }, own) => {
 		const id = thing as ProviderThing;
 		const stored = CatalogValue.at(own, id);
 		const details = DetailsValue.at(own, id);
 		// A member's `own.get` runs only while the factory declares it: bound here, used in the methods.
 		const secrets = own.get(Secrets, {});
+		const mcpSync = own.get(McpSync, {});
 		const infos = own.derive([stored.value], ([now]) => storedModels(now).map(modelInfo));
-		/** Discovers the proxy's models now; a failure is recorded on the catalog and refused with its words. */
+		/** Discovers the proxy's models now; a failure is recorded on the catalog and refused with its words. Either way
+		 * the MCP sync runs after it: its failure is reported, never the refresh's answer. */
 		const refresh = async (ctx: Ctx<PiRoamPrincipal>): Promise<null> => {
 			const { baseUrl, token } = details.value.value;
 			if (baseUrl === "") throw invalid("args", "litellm.proxy: the provider is not set up");
 			const key = token === undefined ? "" : await keyOf(secrets, thing, token, ctx);
+			let failed: unknown;
 			try {
 				const models = await discoverModels(baseUrl, key);
 				await stored.update(
@@ -184,12 +137,18 @@ export default defineFacet((host, self) => {
 					}),
 					ctx,
 				);
-				return null;
 			} catch (cause) {
 				const problem = cause instanceof Error ? cause.message : String(cause);
 				await stored.update((now): StoredCatalog => ({ ...now, problem, failedAt: Date.now() }), ctx);
-				throw refreshFailed(cause);
+				failed = cause;
 			}
+			try {
+				await mcpSync.sync({ provider: thing }, ctx);
+			} catch (error) {
+				reportError(`litellm.proxy: the MCP sync of ${thing} failed`, error, ctx);
+			}
+			if (failed !== undefined) throw refreshFailed(failed);
+			return null;
 		};
 		// A discovery runs at the make, on Refresh models and at a sign-in; the list keeps until then.
 		return {
@@ -259,6 +218,10 @@ export default defineFacet((host, self) => {
 			} catch {
 				// The catalog carries the failure (the Settings face shows it); the made provider stands.
 			}
+		},
+		/** A provider that went: its MCP server goes with it. */
+		deleted: async (thing, ctx) => {
+			await (await ctx.get(McpSync, {})).dropped({ provider: thing }, ctx);
 		},
 		implement: ({ thing, caller, self: object }) => {
 			const catalog = object.get(ProxyCatalog, { thing });

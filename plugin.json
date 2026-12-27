@@ -5,5 +5,5 @@
 	"title": "LiteLLM",
 	"description": "A LiteLLM proxy as a model provider: sign in with the proxy's address and a key, and its models are discovered from the proxy and offered to every session.",
 	"icon": "key",
-	"requires": ["pi.providers", "pi.auth", "pi.secrets"]
+	"requires": ["pi.providers", "pi.auth", "pi.secrets", "pi.mcp"]
 }
