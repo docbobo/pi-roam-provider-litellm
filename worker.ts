@@ -1,8 +1,9 @@
 // The LiteLLM provider kind on a session's worker: its request code sends each request through pi-ai's OpenAI code
 // of its model's API (chat completions today; responses kept for the definitions that one day ask for it). The
 // worker never holds the proxy's key: each request's auth comes from the server (`authorize`). Each request's billed
-// cost, which LiteLLM reports in its `x-litellm-response-cost` header, replaces pi-ai's catalog estimate on the final
-// message (routing groups/aliases have no catalog rates, and LiteLLM's bill can differ from the table).
+// cost, which LiteLLM reports in its `x-litellm-response-cost` header (non-streaming) or in the final usage chunk's
+// `cost` (streaming), replaces pi-ai's catalog estimate on the final message (routing groups/auto-router aliases have
+// no catalog rates, and LiteLLM's bill can differ from the table).
 
 import { defineFacet, PluginError } from "@earendil-works/pi-roam/v1";
 import {
@@ -21,7 +22,7 @@ import {
 import { thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
 import { LITELLM_PROVIDER_NAME, LITELLM_PROVIDER_TYPE, LiteLLMProvider } from "./contract.ts";
-import { reportedCostOf, withReportedCost } from "./cost.ts";
+import { reportedCostOf, reportedCostOfEvent, withReportedCost } from "./cost.ts";
 import { proxyPlugin } from "./plugin.ts";
 
 /** The APIs the kind's model definitions may speak. */
@@ -70,8 +71,9 @@ function litellmProvider(): Provider {
 }
 
 /**
- * Runs `start` with options whose `onResponse` records LiteLLM's `x-litellm-response-cost` header, then forwards
- * its events with a `done` message's `usage.cost` replaced by the reported total when LiteLLM sent one.
+ * Runs `start` with options that record LiteLLM's reported cost — its `x-litellm-response-cost` header, or the
+ * final usage chunk's `cost` on a stream — then forwards its events with a `done` message's `usage.cost` replaced by
+ * that total when LiteLLM sent one.
  */
 function reportingCost<O extends StreamOptions>(
 	model: Model<Api>,
@@ -79,12 +81,18 @@ function reportingCost<O extends StreamOptions>(
 	start: (options: O) => AssistantMessageEventStream,
 ): AssistantMessageEventStream {
 	let reported: number | undefined;
-	const given = options?.onResponse;
+	const givenResponse = options?.onResponse;
+	const givenEvent = options?.onProviderStreamEvent;
 	const sent = {
 		...(options ?? {}),
 		onResponse: async (response: ProviderResponse, seen: Model<Api>) => {
 			reported = reportedCostOf(response.headers);
-			await given?.(response, seen);
+			await givenResponse?.(response, seen);
+		},
+		onProviderStreamEvent: async (data: unknown, seen: Model<Api>) => {
+			const cost = reportedCostOfEvent(data);
+			if (cost !== undefined) reported = cost;
+			await givenEvent?.(data, seen);
 		},
 	} as O;
 	const inner = start(sent);
